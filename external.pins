@@ -1,0 +1,15 @@
+# External inputs, pinned by full commit SHA (never by branch name).
+# Read by tools/fetch-sources.sh ("name = url#commit").
+
+# The engine: gbarecomp, the GBA static recompiler (ROM -> C) and its
+# cycle-accurate runtime. MIT. The build-time patches in
+# platform/core/gbarecomp/ apply over it. There is no separate game port repo
+# for this title: the recompiler entry points are committed at
+# platform/core/gbarecomp/aw2-entries.txt.
+gbarecomp = https://github.com/sp00nznet/gbarecomp.git#ac1176f467cbb708f58785e65f36b4f091a8ab20
+
+# The cartridge: Advance Wars 2: Black Hole Rising (USA), 8,388,608 bytes,
+# headerless. Supply your own image; the build gate is the sha256 below and the
+# size. Full digest table in rom/README.md.
+rom_size = 8388608
+rom_sha256 = ef3cc89273f9df88020f07751ea6306b25c39df01893822fe431550eedf9b134

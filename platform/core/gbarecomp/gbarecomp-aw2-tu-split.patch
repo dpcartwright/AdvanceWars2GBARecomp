@@ -1,0 +1,190 @@
+diff -r a/include/gba/translate.h b/include/gba/translate.h
+--- a/include/gba/translate.h	2026-10-08 13:38:34.000000000 +0100
++++ b/include/gba/translate.h	2026-12-21 18:52:38.088378388 +0000
+@@ -48,6 +48,12 @@
+  * Returns number of files created, or -1 on error. */
+ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* outdir);
+ 
++/* Byte budget for funcs_*.c packing in translate_multi (bytes; 0 = the legacy
++ * fixed per-file function count). Set from the CLI (--func-file-mb) before
++ * calling translate_multi. Packing is source-neutral (identical emitted C per
++ * function) but not object-neutral; see the note in translate.c. */
++extern long long g_func_file_budget;
++
+ /* Translate a single ARM instruction to C statements. */
+ void translate_arm_insn(TranslateCtx* ctx, const ArmInsn* insn, u32 addr);
+ 
+diff -r a/src/main.c b/src/main.c
+--- a/src/main.c	2026-10-08 13:38:34.000000000 +0100
++++ b/src/main.c	2026-12-21 16:59:45.305269715 +0000
+@@ -26,6 +26,8 @@
+     fprintf(stderr, "\nTranslate options:\n");
+     fprintf(stderr, "  -o <file>         Output C file path (required)\n");
+     fprintf(stderr, "  --multi           Write a buildable multi-file project into -o <dir>\n");
++    fprintf(stderr, "  --func-file-mb <n> Pack funcs_*.c at function boundaries under an n-MB\n");
++    fprintf(stderr, "                      budget (with --multi; 0/absent = legacy split)\n");
+     fprintf(stderr, "\nAnalyze/translate options:\n");
+     fprintf(stderr, "  --entries <file>  Extra entry points, one hex address per line\n");
+ }
+@@ -169,12 +171,15 @@
+ static int cmd_translate(const char* rom_path, int argc, char* argv[]) {
+     const char* output_path = NULL;
+     bool multi_file = false;
++    long long func_file_mb = 0;
+ 
+     for (int i = 0; i < argc; i++) {
+         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+             output_path = argv[++i];
+         } else if (strcmp(argv[i], "--multi") == 0) {
+             multi_file = true;
++        } else if (strcmp(argv[i], "--func-file-mb") == 0 && i + 1 < argc) {
++            func_file_mb = atoll(argv[++i]);
+         }
+     }
+ 
+@@ -200,6 +205,7 @@
+     printf("\n--- Translation Phase ---\n");
+ 
+     if (multi_file) {
++        g_func_file_budget = func_file_mb > 0 ? func_file_mb * 1048576LL : 0;
+         int num_files = translate_multi(rom, analysis, output_path);
+         if (num_files < 0) {
+             fprintf(stderr, "Error: failed to create output directory '%s'\n", output_path);
+diff -r a/src/translate.c b/src/translate.c
+--- a/src/translate.c	2026-12-21 18:52:51.858094712 +0000
++++ b/src/translate.c	2026-12-21 18:52:58.288150095 +0000
+@@ -1549,11 +1549,38 @@
+     *out_count = count;
+ }
+ 
++/* Byte budget for funcs_*.c packing in translate_multi (bytes; 0 = legacy
++ * fixed 100-functions-per-file split). Set from the CLI (--func-file-mb). */
++long long g_func_file_budget = 0;
++
+ int translate_multi(const GbaRom* rom, const AnalysisCtx* analysis, const char* outdir) {
+     MKDIR(outdir);
+ 
+     int funcs_per_file = 100;
+-    int num_func_files = (analysis->num_functions + funcs_per_file - 1) / funcs_per_file;
++    /* Budget packing (AW2 opt-3): when func_budget > 0 the function files are
++     * packed at function boundaries under a byte budget instead of the fixed
++     * per-file count. Source-neutral: translate_function is self-contained per
++     * call (it resets indent, local_blocks, num_local_blocks and setjmp_resume
++     * before returning) and function names are address-based (func_%08X), so
++     * each function's emitted C is identical wherever it lands. Not
++     * object-neutral, though: gcc inlines the cpu_* header helpers
++     * TU-dependently, so the linked binary differs from the legacy split's.
++     * Semantics are unaffected — AW1 lockstep conformance is byte-identical.
++     * The point is compile cost:
++     * gcc -O1 time is superlinear in TU size (AW2's 633 MB funcs TU had not
++     * finished after 17 minutes), so files are capped at the budget and the
++     * work spreads across many small TUs. Functions are never split — one
++     * larger than the budget gets a file of its own, so the largest function
++     * is the floor on file size. The unresolved.c scan enumerates
++     * funcs_%03d.c by index up to 999, so the budget must keep the file count
++     * below 999 (>=16 MB is safe for an 11 GB tree). */
++    const long long func_budget = g_func_file_budget;
++    int num_func_files;
++    if (func_budget > 0) {
++        num_func_files = 0; /* the streaming pack below counts the real files */
++    } else {
++        num_func_files = (analysis->num_functions + funcs_per_file - 1) / funcs_per_file;
++    }
+ 
+     /* Collect block addresses that need stub functions */
+     u32* stubs = NULL;
+@@ -1639,28 +1666,81 @@
+     }
+ 
+     /* 2. Write function files (funcs_000.c, funcs_001.c, ...) */
+-    for (int file_idx = 0; file_idx < num_func_files; file_idx++) {
++    if (func_budget > 0) {
++        /* Streaming budget pack: each function is emitted into a tmpfile
++         * (C89-portable — the toolkit builds with MSVC too, which lacks
++         * open_memstream) and appended to the current file unless the byte
++         * budget or the funcs_per_file cap forces the next one. A fresh
++         * TranslateCtx per function emits exactly what the shared per-file
++         * ctx emits: translate_function resets every field it touches. */
++        int file_idx = 0;
++        int f_count = 0;
++        long long f_bytes = 0;
+         char path[512];
+         snprintf(path, sizeof(path), "%s/funcs_%03d.c", outdir, file_idx);
+         FILE* f = fopen(path, "w");
+         if (!f) return -1;
+-
+-        fprintf(f, "/* Auto-generated by gbarecomp - %s (%s) - Part %d/%d */\n",
+-                rom->title, rom->game_code, file_idx + 1, num_func_files);
++        fprintf(f, "/* Auto-generated by gbarecomp - %s (%s) - Part %d (budget %lld MB/file) */\n",
++                rom->title, rom->game_code, file_idx + 1, func_budget / (1024 * 1024));
+         fprintf(f, "#include \"game.h\"\n\n");
+ 
+-        TranslateCtx* ctx = translate_create(rom, analysis, f);
++        for (int i = 0; i < analysis->num_functions; i++) {
++            FILE* ms = tmpfile();
++            if (!ms) { fclose(f); return -1; }
++            TranslateCtx* mctx = translate_create(rom, analysis, ms);
++            translate_function(mctx, &analysis->functions[i]);
++            translate_free(mctx);
++            fflush(ms);
++            long sz = ftell(ms);
++            rewind(ms);
+ 
+-        int start = file_idx * funcs_per_file;
+-        int end = start + funcs_per_file;
+-        if (end > analysis->num_functions) end = analysis->num_functions;
+-
+-        for (int i = start; i < end; i++) {
+-            translate_function(ctx, &analysis->functions[i]);
++            if (f_count > 0 &&
++                (f_count >= funcs_per_file || f_bytes + (long long)sz > func_budget)) {
++                fclose(f);
++                file_idx++;
++                f_count = 0;
++                f_bytes = 0;
++                snprintf(path, sizeof(path), "%s/funcs_%03d.c", outdir, file_idx);
++                f = fopen(path, "w");
++                if (!f) { fclose(ms); return -1; }
++                fprintf(f, "/* Auto-generated by gbarecomp - %s (%s) - Part %d (budget %lld MB/file) */\n",
++                        rom->title, rom->game_code, file_idx + 1, func_budget / (1024 * 1024));
++                fprintf(f, "#include \"game.h\"\n\n");
++            }
++            char copybuf[65536];
++            size_t n;
++            while ((n = fread(copybuf, 1, sizeof(copybuf), ms)) > 0)
++                fwrite(copybuf, 1, n, f);
++            f_count++;
++            f_bytes += (long long)sz;
++            fclose(ms);
+         }
+-
+-        translate_free(ctx);
+         fclose(f);
++        num_func_files = file_idx + 1;
++    } else {
++        for (int file_idx = 0; file_idx < num_func_files; file_idx++) {
++            char path[512];
++            snprintf(path, sizeof(path), "%s/funcs_%03d.c", outdir, file_idx);
++            FILE* f = fopen(path, "w");
++            if (!f) return -1;
++
++            fprintf(f, "/* Auto-generated by gbarecomp - %s (%s) - Part %d/%d */\n",
++                    rom->title, rom->game_code, file_idx + 1, num_func_files);
++            fprintf(f, "#include \"game.h\"\n\n");
++
++            TranslateCtx* ctx = translate_create(rom, analysis, f);
++
++            int start = file_idx * funcs_per_file;
++            int end = start + funcs_per_file;
++            if (end > analysis->num_functions) end = analysis->num_functions;
++
++            for (int i = start; i < end; i++) {
++                translate_function(ctx, &analysis->functions[i]);
++            }
++
++            translate_free(ctx);
++            fclose(f);
++        }
+     }
+ 
+     /* 3. Write stub files with real translated code where possible */

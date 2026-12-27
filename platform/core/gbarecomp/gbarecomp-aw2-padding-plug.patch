@@ -1,0 +1,111 @@
+diff -r a/src/analysis.c b/src/analysis.c
+--- a/src/analysis.c	2026-12-21 18:49:07.859599056 +0000
++++ b/src/analysis.c	2026-12-21 18:20:41.590062240 +0000
+@@ -108,6 +108,47 @@
+     return item;
+ }
+ 
++/* ---- Phase 0: padding plug ---- */
++
++/* Unfilled cartridge space is a sea of one repeated byte (0xFF on most
++ * media, 0x00 on some). 0xFFFFFFFF decodes as ARM SWI, and the SWI handler
++ * continues execution after the call, so any sweep that enters the sea
++ * marches word-by-word to ROM-end, absorbing megabytes of unreachable
++ * padding into "functions" (AW2: the final 1.9MB became ~223 monster
++ * functions of 16-41MB of C, about half the generated tree, with zero
++ * references from real code). The entry scan already rejects padding words
++ * (the 0x0000/0xFFFF/0xDEAD/0xBEEF check); in-flight sweeps did not.
++ * Pre-mark every long run of one repeated byte CODE_DATA: is_visited() is
++ * then true across the run, so queue_push_ex and the block loops stop at
++ * its edge instead of entering it.
++ *
++ * Threshold: 64 consecutive identical bytes - 16 identical 32-bit ARM words
++ * or 32 identical Thumb halfwords. No real function body contains that;
++ * every filler region does. Only whole halfwords fully inside the run are
++ * marked, so the code byte next to a run is never touched. */
++#define PADDING_RUN_MIN 64
++
++static void mark_padding_runs(AnalysisCtx* ctx) {
++    const u32 size = ctx->rom->size;
++    u32 off = 0;
++    int runs = 0;
++    u64 padded = 0;
++    while (off < size) {
++        u8 b = rom_read8(ctx->rom, GBA_ROM_START + off);
++        u32 start = off;
++        while (off < size && rom_read8(ctx->rom, GBA_ROM_START + off) == b)
++            off++;
++        if (off - start < PADDING_RUN_MIN) continue;
++        u32 lo = (start + 1u) & ~1u;   /* first whole halfword inside run */
++        for (u32 o = lo; o + 2u <= off; o += 2u)
++            mark_code(ctx, GBA_ROM_START + o, CODE_DATA);
++        runs++;
++        padded += off - start;
++    }
++    printf("[analysis] Phase 0: %d padding run(s), %llu byte(s) marked data\n",
++           runs, (unsigned long long)padded);
++}
++
+ /* ---- Block management ---- */
+ 
+ static BasicBlock* add_block(AnalysisCtx* ctx) {
+@@ -1117,6 +1158,9 @@
+ }
+ 
+ void analysis_run(AnalysisCtx* ctx) {
++    /* Phase 0 first: pad runs are data, so no sweep or entry queued below
++     * can decode them (see mark_padding_runs). */
++    mark_padding_runs(ctx);
+     /* ROM header entry first, then the title's extra entries (function
+      * pointers the descent can't see), in that order: queue order decides
+      * which function a shared block is first attributed to. */
+diff -r a/src/translate.c b/src/translate.c
+--- a/src/translate.c	2026-12-21 18:49:07.864226869 +0000
++++ b/src/translate.c	2026-12-21 18:20:56.416032593 +0000
+@@ -1291,10 +1291,12 @@
+     emit_raw(ctx, "}\n");
+ }
+ 
+-/* MSVC's optimizer is superlinear in function size: Advance Wars' 14k-line
++/* The optimizers are superlinear in function size: Advance Wars' 14k-line
+  * func_0809E6D2 (under 200 blocks, ~5k instructions) held one TU at /O1 for
+- * over an hour. Functions above this many instructions compile unoptimized;
+- * they are rare and mostly straight-line, so little speed is lost. */
++ * over an hour on MSVC alone; gcc -O1 shows the same pathology (a 40MB
++ * function did not finish in 40 minutes). Functions above this many
++ * instructions compile unoptimized on every compiler; they are rare and
++ * mostly straight-line, so little speed is lost. */
+ #define HUGE_FUNC_INSNS 1500
+ #define HUGE_FUNC_BLOCKS 250
+ 
+@@ -1314,7 +1316,20 @@
+     bool huge = function_is_huge(ctx, func);
+     emit_raw(ctx, "\n/* Function at 0x%08X (%s) */\n",
+              func->entry, func->mode == CODE_ARM ? "ARM" : "Thumb");
+-    if (huge) emit_raw(ctx, "#ifdef _MSC_VER\n#pragma optimize(\"\", off)\n#endif\n");
++    if (huge) emit_raw(ctx,
++        "#if defined(_MSC_VER)\n"
++        "#pragma optimize(\"\", off)\n"
++        "#elif defined(__clang__)\n"
++        "__attribute__((optnone))\n"
++        "#elif defined(__GNUC__)\n"
++        /* Caveats: the attribute applies to this function only - it cannot
++         * stop the rest of the TU being optimized, and gcc may still run
++         * passes the -O0 switch would not disable. Harmless here: these
++         * functions are huge and standalone, worst case is a slow compile.
++         * clang ignores gcc's optimize attribute (hence the optnone branch,
++         * clang >= 9); older compilers get neither and compile as before. */
++        "__attribute__((optimize(\"O0\")))\n"
++        "#endif\n");
+     emit_raw(ctx, "void func_%08X(void) {\n", func->entry);
+     emit_raw(ctx, "    RECOMP_ENTER(0x%08Xu);\n", func->entry);
+     ctx->indent = 1;
+@@ -1457,7 +1472,7 @@
+     ctx->num_local_blocks = 0;
+     free(sorted_blocks);
+     emit_raw(ctx, "}\n");
+-    if (huge) emit_raw(ctx, "#ifdef _MSC_VER\n#pragma optimize(\"\", on)\n#endif\n");
++    if (huge) emit_raw(ctx, "#if defined(_MSC_VER)\n#pragma optimize(\"\", on)\n#endif\n");
+ }
+ 
+ void translate_all(TranslateCtx* ctx) {

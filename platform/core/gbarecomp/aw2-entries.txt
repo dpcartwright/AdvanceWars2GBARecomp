@@ -1,0 +1,83 @@
+# Advance Wars 2: Black Hole Rising (USA), game code AW2E
+# ROM SHA1 14dd0b22c894865867aff89e8116b2dffae25605
+#
+# Entry points for gbarecomp (passed with --entries). One hex address per
+# line, Thumb bit cleared.
+#
+# These are BOUNDARY-ATTRIBUTION targets, not discovery seeds: the analyzer's
+# own sweeps (reset-vector descent, PUSH{..,lr}/STMDB prologue scan, whole-ROM
+# odd-word pointer scan) find 32 of these 33 on their own; queuing them here
+# makes each claim its own tight function boundary instead of being absorbed
+# into a descending sweep's block. The set AND the order are load-bearing —
+# the 600-frame-verified gen tree's block attribution depends on both
+# (dropping, duplicating, or reordering entries was measured to break the
+# build; see tools/harness/aw2-entries-verify.sh).
+#
+# Provenance: derived independently from this ROM — static disassembly +
+# xref/literal-pool scans + the gbarecomp analyzer's own with/without-entries
+# A/B runs, cross-checked against runtime watchpoint/trace observation of the
+# booted machine (callback-slot writes, trampoline dispatch, per-frame
+# execution). The result agrees address-for-address with the historical
+# Eebit/aw2bhr decompilation list that previously seeded this file; that
+# agreement is validation (same ROM, same correct answer), not provenance.
+# See docs/decisions/0032-licensing-and-public-build-tools-release.md.
+
+# Startup (ARM): 0x080000C0 is the reset-vector branch target (header word at
+# 0x08000000 = B 0x080000C0); 0x080000FC is the IRQ handler crt0 installs at
+# vector 0x03007FFC. NOTE: entries are forced to Thumb, but 0x080000FC is
+# ARM, so the gen tree carries a misdecoded func_080000FC. Harmless: runtime
+# IRQ dispatch exact-misses the odd bx_table key (0x080000FD) and runs the
+# real handler through the interpreter fallback (observed executing).
+0x080000C0
+0x080000FC
+
+# Main entry (Thumb): AgbMain — init sequence + task loop. The loop reads
+# task[0] at 0x030040EC every iteration; the per-iteration poll handles input
+# and the A/B/Select/Start combo reset path.
+0x08036D1C
+0x08036E18
+0x08036CB4
+0x08036E54
+0x08036C4C
+
+# Tasks registered during AgbMain init, called via stored pointers: EWRAM
+# callback slots 0x0200CC24/0x0200CC28 (written by the registrar 0x0801A79C)
+# and IWRAM task slots 0x030040EC (task[0], read every frame) / 0x030040D0
+# (task[1]) / 0x03002FE0 (callback slot). Dispatch is through the trampoline
+# table at 0x0808BBBC (BX r0/r1/r2/r3).
+0x08016B2C
+0x08016A54
+0x080366F4
+0x08036884
+0x080368E8
+0x0804A010
+0x08036B48
+0x08036B4C
+0x0806A454
+
+# Init-sequence callees — direct BL targets of AgbMain's init block (0x0801A79C
+# is the callback registrar that writes the EWRAM slots above).
+0x0801A79C
+0x08016E3C
+0x0803D48C
+0x080129D4
+0x080128C4
+0x080128D0
+0x0801BB00
+0x0801BB10
+0x0801F00C
+0x0801B780
+
+# BIOS-region svc stubs (0x0808Axxx). 0x0808AAD4 / 0x0808AAEC / 0x0808AAF4 are
+# direct-BL callees (not pointer-called); 0x0808AD6C also has a data-region ref.
+0x0808AAD4
+0x0808AAEC
+0x0808AAF4
+0x0808AD6C
+# Indirect-call drivers in the 0x0801Axxx-Bxxx engine region (siblings of the
+# AW1 entries 0x0801ADAC/0x0801AFFE family): they read the EWRAM callback slots
+# (0x0200CC24..) written by the registrar 0x0801A79C and call through them via
+# the 0x0808BBBC trampoline table.
+0x0801A7D8
+0x0801ABF8
+0x0801ADC8

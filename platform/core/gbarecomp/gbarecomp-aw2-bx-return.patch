@@ -1,0 +1,260 @@
+diff -r a/include/gba/translate.h b/include/gba/translate.h
+--- a/include/gba/translate.h	2026-12-21 23:04:39.985857760 +0000
++++ b/include/gba/translate.h	2026-12-21 23:04:39.986482667 +0000
+@@ -20,6 +20,10 @@
+     /* Continuation of this function's setjmp call (0 = none): a longjmp
+      * comes back there from wherever the function is, see emit_called */
+     u32 setjmp_resume;
++    /* Bitmask (bits 0..15) of registers proven to hold LR through the
++     * current function (MOV rN, lr and never overwritten): a BX through
++     * one is a return, not cpu_bx dispatch (see scan_saved_lr_regs) */
++    u32 saved_lr_mask;
+ } TranslateCtx;
+ 
+ /* Create a translator context. `out` is the output file to write C code to. */
+diff -r a/src/translate.c b/src/translate.c
+--- a/src/translate.c	2026-12-21 23:04:39.984265874 +0000
++++ b/src/translate.c	2026-12-21 23:04:39.985158311 +0000
+@@ -47,6 +47,201 @@
+     return &an->blocks[found];
+ }
+ 
++/* ---- Saved-LR register dataflow (BX-through-saved-lr return) ----
++ *
++ * AW2's m4a sound driver (func_0806FBD4 and siblings) saves the caller's
++ * return address across calls with `MOV r12, lr`, then exits with
++ * `BX r12`. On hardware that BX returns to the caller. The translator's
++ * THUMB_BX/ARM_BX arm recognises BX lr, POP+BX and MOV lr,pc+BX, but not
++ * this shape, and falls through to `cpu_bx(rN); return;` — the call
++ * dispatch path. cpu_bx only dispatches function ENTRY addresses, so a
++ * mid-function return address misses bx_table and falls into the ROM
++ * interpreter, which re-executes the caller's continuation and leaves a
++ * mismatched g_ret; the caller's RECOMP_CALLED then unwinds the whole C
++ * stack and the game's main loop returns (AW2: frame-48 death).
++ *
++ * The fix is a per-function dataflow pass: a register that (a) receives LR
++ * via an unconditional MOV rN, lr, and (b) is written by no other
++ * instruction in the function, provably holds the caller's LR at every BX
++ * through it. Those BXs emit RECOMP_RETURN (the return/wind path) instead
++ * of cpu_bx. Registers overwritten anywhere in the function are excluded
++ * (conservative: a false negative leaves a genuine call as cpu_bx, never
++ * the reverse). */
++
++/* Registers written by a Thumb instruction (bits 0..15). */
++static u32 thumb_writes_mask(const ThumbInsn* insn) {
++    u32 m = 0;
++    switch (insn->type) {
++    case THUMB_MOVE_SHIFTED:
++    case THUMB_ADD_SUB:
++        m |= 1u << insn->rd;
++        break;
++    case THUMB_MOV_CMP_ADD_SUB_IMM:
++        /* hi_op: 0 MOV, 1 CMP, 2 ADD, 3 SUB — CMP writes no register */
++        if (insn->hi_op != THUMB_HI_CMP) m |= 1u << insn->rd;
++        break;
++    case THUMB_ALU_OPS:
++        /* TST/CMP/CMN only set flags; every other ALU op writes Rd */
++        if (insn->alu_op != THUMB_ALU_TST && insn->alu_op != THUMB_ALU_CMP &&
++            insn->alu_op != THUMB_ALU_CMN)
++            m |= 1u << insn->rd;
++        break;
++    case THUMB_HI_REG_OPS:
++        if (insn->hi_op == THUMB_HI_ADD || insn->hi_op == THUMB_HI_MOV) {
++            if (insn->rd == REG_PC) m |= 1u << REG_PC;
++            else m |= 1u << insn->rd;
++        }
++        break;
++    case THUMB_BX:
++        m |= 1u << REG_PC;
++        break;
++    case THUMB_PC_REL_LOAD:
++    case THUMB_LOAD_ADDR:
++        m |= 1u << insn->rd;
++        break;
++    case THUMB_LOAD_STORE_REG:
++    case THUMB_LOAD_STORE_SIGN:
++    case THUMB_LOAD_STORE_IMM:
++    case THUMB_LOAD_STORE_HALF:
++    case THUMB_SP_REL_LOAD_STORE:
++        if (insn->is_load) m |= 1u << insn->rd;
++        break;
++    case THUMB_ADD_SP:
++        m |= 1u << REG_SP;
++        break;
++    case THUMB_PUSH_POP:
++        m |= 1u << REG_SP;
++        if (insn->is_load) {
++            for (int i = 0; i < 8; i++)
++                if (insn->rlist & (1u << i)) m |= 1u << i;
++            if (insn->pc_or_lr) m |= 1u << REG_PC;
++        }
++        break;
++    case THUMB_MULTI_LOAD_STORE:
++        m |= 1u << insn->rs;   /* base register write-back */
++        if (insn->is_load) {
++            for (int i = 0; i < 8; i++)
++                if (insn->rlist & (1u << i)) m |= 1u << i;
++        }
++        break;
++    case THUMB_SWI:
++        /* BIOS SWI results land in the argument/return registers */
++        m |= (1u << REG_R0) | (1u << REG_R1) | (1u << REG_R2) | (1u << REG_R3);
++        break;
++    case THUMB_COND_BRANCH:
++    case THUMB_BRANCH:
++    case THUMB_LONG_BRANCH:
++    case THUMB_UNDEFINED:
++        break;
++    default:
++        break;
++    }
++    return m;
++}
++
++/* Registers written by an ARM instruction (bits 0..15). */
++static u32 arm_writes_mask(const ArmInsn* insn) {
++    u32 m = 0;
++    switch (insn->type) {
++    case ARM_AND: case ARM_EOR: case ARM_SUB: case ARM_RSB:
++    case ARM_ADD: case ARM_ADC: case ARM_SBC: case ARM_RSC:
++    case ARM_ORR: case ARM_MOV: case ARM_BIC: case ARM_MVN:
++        m |= 1u << insn->rd;
++        break;
++    case ARM_TST: case ARM_TEQ: case ARM_CMP: case ARM_CMN:
++        break;   /* flags only */
++    case ARM_MUL: case ARM_MLA:
++        m |= 1u << insn->rd;
++        break;
++    case ARM_UMULL: case ARM_UMLAL: case ARM_SMULL: case ARM_SMLAL:
++        m |= (1u << insn->rd) | (1u << insn->rn);  /* RdLo / RdHi */
++        break;
++    case ARM_B:
++        break;
++    case ARM_BL:
++        m |= 1u << REG_LR;
++        break;
++    case ARM_BX:
++        m |= 1u << REG_PC;
++        break;
++    case ARM_LDR: case ARM_LDRH: case ARM_LDRSB: case ARM_LDRSH:
++        m |= 1u << insn->rd;
++        /* LDR updates the base register with write-back, and the emitted
++         * post-indexed form always updates it */
++        if (insn->type == ARM_LDR && (!insn->p || insn->w))
++            m |= 1u << insn->rn;
++        break;
++    case ARM_STR:
++        if (!insn->p || insn->w) m |= 1u << insn->rn;
++        break;
++    case ARM_STRH:
++        break;   /* emitted halfword stores never write the base back */
++    case ARM_LDM:
++        for (int i = 0; i < 16; i++)
++            if (insn->reg_list & (1u << i)) m |= 1u << i;
++        if (insn->w) m |= 1u << insn->rn;
++        break;
++    case ARM_STM:
++        if (insn->w) m |= 1u << insn->rn;
++        break;
++    case ARM_SWP: case ARM_SWPB:
++        m |= 1u << insn->rd;
++        break;
++    case ARM_MRS:
++        m |= 1u << insn->rd;
++        break;
++    case ARM_MSR:
++        break;
++    case ARM_SWI:
++        m |= (1u << REG_R0) | (1u << REG_R1) | (1u << REG_R2) | (1u << REG_R3);
++        break;
++    case ARM_UNDEFINED:
++        break;
++    default:
++        break;
++    }
++    return m;
++}
++
++/* Registers that provably hold LR throughout the function: assigned by an
++ * unconditional MOV rN, lr and written by no other instruction in any of
++ * the function's blocks. */
++static u32 scan_saved_lr_regs(const TranslateCtx* ctx, const u32* blocks, int nblocks) {
++    u32 saved = 0, written = 0;
++    for (int b = 0; b < nblocks; b++) {
++        const BasicBlock* bb = block_find_by_start(ctx->analysis, blocks[b]);
++        if (!bb) continue;
++        if (bb->mode == CODE_ARM) {
++            for (u32 addr = bb->start; addr < bb->end; addr += 4) {
++                ArmInsn insn = arm_decode(rom_read32(ctx->rom, addr));
++                if (insn.type == ARM_MOV && insn.cond == COND_AL &&
++                    insn.rd != REG_PC && insn.rd != REG_LR && !insn.i &&
++                    insn.rm == REG_LR && insn.shift_type == SHIFT_LSL &&
++                    insn.shift_amount == 0 && !insn.shift_reg) {
++                    saved |= 1u << insn.rd;
++                } else {
++                    written |= arm_writes_mask(&insn);
++                }
++            }
++        } else {
++            u32 addr = bb->start;
++            while (addr < bb->end) {
++                ThumbInsn insn = thumb_decode(rom_read16(ctx->rom, addr));
++                if (insn.type == THUMB_HI_REG_OPS && insn.hi_op == THUMB_HI_MOV &&
++                    insn.rd != REG_PC && insn.rd != REG_LR && insn.rs == REG_LR) {
++                    saved |= 1u << insn.rd;
++                } else if (insn.type == THUMB_LONG_BRANCH) {
++                    written |= 1u << REG_LR;   /* BL pair writes LR */
++                } else {
++                    written |= thumb_writes_mask(&insn);
++                }
++                addr += 2;
++            }
++        }
++    }
++    return saved & ~written;
++}
++
+ /* Open-addressing set of u32 addresses. Stores key+1 so key 0 is
+  * representable; 0 = empty slot. Membership only - callers keep their
+  * own arrays for emission order. */
+@@ -592,6 +787,10 @@
+         begin_cond(ctx, insn->cond);
+         if (insn->rm == REG_LR) {
+             emit(ctx, "RECOMP_RETURN(r[14]); /* BX LR */");
++        } else if (ctx->saved_lr_mask & (1u << insn->rm)) {
++            /* MOV rN, lr saved across calls: BX through it is a return */
++            emit(ctx, "r[15] = %s; RECOMP_RETURN(%s); /* saved-lr return */",
++                 reg_c(insn->rm), reg_c(insn->rm));
+         } else if (addr >= 4 && rom_read32(ctx->rom, addr - 4) == 0xE1A0E00Fu) {
+             /* MOV lr, pc; BX rN: an indirect call that comes back here */
+             emit(ctx, "g_ret = 0; cpu_bx(%s); /* call via MOV lr, pc */", reg_c(insn->rm));
+@@ -1059,6 +1258,10 @@
+                  * caller, but not always (see RECOMP_RETURN) */
+                 emit(ctx, "r[15] = %s; RECOMP_RETURN(%s); /* POP+BX return */",
+                      reg_c((u8)insn->rs), reg_c((u8)insn->rs));
++            } else if (ctx->saved_lr_mask & (1u << insn->rs)) {
++                /* MOV rN, lr saved across calls: BX through it is a return */
++                emit(ctx, "r[15] = %s; RECOMP_RETURN(%s); /* saved-lr return */",
++                     reg_c((u8)insn->rs), reg_c((u8)insn->rs));
+             } else if (addr >= 2 && rom_read16(ctx->rom, addr - 2) == 0x46FE) {
+                 /* MOV lr, pc; BX rN: an indirect call that comes back here */
+                 emit(ctx, "g_ret = 0; cpu_bx(%s); /* call via MOV lr, pc */", reg_c((u8)insn->rs));
+@@ -1364,6 +1567,10 @@
+     ctx->local_blocks = sorted_blocks;
+     ctx->num_local_blocks = nblocks;
+ 
++    /* Registers proven to hold LR through this function (MOV rN, lr and
++     * never overwritten): a BX through one is a return, not cpu_bx dispatch */
++    ctx->saved_lr_mask = scan_saved_lr_regs(ctx, sorted_blocks, nblocks);
++
+     /* A Thumb BL to setjmp: its continuation is where a longjmp resumes */
+     ctx->setjmp_resume = 0;
+     for (int b = 0; b < nblocks && !ctx->setjmp_resume; b++) {
+@@ -1470,6 +1677,7 @@
+     ctx->indent = 0;
+     ctx->local_blocks = NULL;
+     ctx->num_local_blocks = 0;
++    ctx->saved_lr_mask = 0;
+     free(sorted_blocks);
+     emit_raw(ctx, "}\n");
+     if (huge) emit_raw(ctx, "#if defined(_MSC_VER)\n#pragma optimize(\"\", on)\n#endif\n");

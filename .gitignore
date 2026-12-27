@@ -1,0 +1,13 @@
+# Cartridge images and everything derived from them: never commit.
+rom/*
+!rom/README.md
+*.gba
+*.sav
+*.srm
+*.state
+# Fetched engine, generated game C, build output
+external/
+build/
+build/aw2/
+dist/
+__pycache__/

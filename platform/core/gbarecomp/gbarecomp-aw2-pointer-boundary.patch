@@ -1,0 +1,44 @@
+diff -r a/src/analysis.c b/src/analysis.c
+--- a/src/analysis.c	2026-12-22 19:55:43.447627353 +0000
++++ b/src/analysis.c	2026-12-22 19:55:43.448843532 +0000
+@@ -448,19 +448,32 @@
+ }
+ 
+ /* True when a function end (BX, POP {pc}, unconditional B) sits within the 12
+- * bytes before `addr`: the usual place a new function starts, after optional
+- * alignment padding and up to two literal-pool words. Used to vet code
+- * pointers found in data before analyzing code nothing else reaches. The
+- * pool words aren't checked (they're arbitrary data), so this is a heuristic;
+- * an unanalyzed target that passes it is analyzed as a function entry. */
++ * bytes before `addr`, with only segmentation DATA between the end
++ * instruction and `addr`: the usual place a new function starts, after
++ * optional alignment padding and up to two literal-pool words. Used to vet
++ * code pointers found in data before analyzing code nothing else reaches.
++ * AW2-POINTER-BOUNDARY: intervening decoded code means `addr` sits inside an
++ * existing code run, not at a new leaf-function boundary. Without the
++ * DATA-only guard, a data word pointing at a function interior passes the
++ * heuristic when a nearby earlier function's end lies within 12 bytes (AW2:
++ * 0x0806FD01 -> 0x0806FD00, 12 bytes after ply_vol's preceding function end
++ * BX r12 at 0x0806FCF4). That queues 0x0806FD00 as a fresh entry; it is
++ * analyzed before ply_vol's BL continuation reaches 0x0806FD00, so the
++ * continuation block stops at visited 0x0806FD00 and ply_vol loses its
++ * track-volume tail (aw2 gameplay audio silence). Rejecting the fresh entry
++ * leaves the pointer to become a late entry once ply_vol is analyzed, and
++ * Phase 7 duplicates the tail into its own copy without truncating the host. */
+ static bool thumb_follows_function_end(const AnalysisCtx* ctx, u32 addr) {
+     for (u32 back = 2; back <= 12; back += 2) {
+         u32 prev = addr - back;
+         if (prev < GBA_ROM_START) return false;
+         u16 hw = rom_read16(ctx->rom, prev);
+-        if ((hw & 0xFF87) == 0x4700) return true;          /* BX Rs */
+-        if ((hw & 0xFF00) == 0xBD00) return true;          /* POP {.., pc} */
+-        if ((hw & 0xF800) == 0xE000) return true;          /* B label */
++        if ((hw & 0xFF87) == 0x4700 || (hw & 0xFF00) == 0xBD00 ||
++            (hw & 0xF800) == 0xE000) {                    /* BX Rs / POP {..,pc} / B label */
++            for (u32 x = prev + 2; x < addr; x += 2)
++                if (ctx->codemap[addr_to_idx(x)] != CODE_DATA) return false;
++            return true;
++        }
+     }
+     return false;
+ }
