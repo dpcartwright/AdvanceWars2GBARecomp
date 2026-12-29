@@ -1,0 +1,20 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Advance Wars 2: Black Hole Rising",
+  "system": "GBA",
+  "type": "recomp",
+  "toolchain": "gbarecomp",
+  "original": {
+    "region": "USA",
+    "size": 8388608
+  },
+  "project": "AdvanceWars2GBARecomp",
+  "status": "released",
+  "maintainers": [
+    {
+      "name": "dpcartwright",
+      "link": "https://github.com/dpcartwright"
+    }
+  ],
+  "notes": "USA image; SHA-1 not yet recorded in rom/README.md, only SHA-256 ef3cc89273f9df88020f07751ea6306b25c39df01893822fe431550eedf9b134."
+}
